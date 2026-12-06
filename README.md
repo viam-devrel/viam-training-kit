@@ -69,15 +69,16 @@ outcome = cache.fetch_or_build(bucket, f"_cache/lerobot/{key}", Path("/tmp/datas
   Parquet files, and the rows can come back in a different order, so hashing the raw bytes would miss. Put
   every setting that changes the output into the settings, including your converter's version.
 - **Building once:** the first job to create `_LOCK` (a write that only succeeds if the object doesn't exist)
-  converts, uploads, and writes `_COMPLETE` last. Other jobs wait for `_COMPLETE` and download it. A lock older
-  than `stale_s`, or one holding the job's own ID (Vertex restarts a crashed script under the same job), is
-  taken over. If `wait_s` runs out, the job converts locally and doesn't publish.
+  converts, uploads, and writes `_COMPLETE` last. While it converts, it refreshes the lock every `stale_s / 3`,
+  so conversions may take longer than `stale_s`. Other jobs wait for `_COMPLETE` and download it. A lock that
+  went unrefreshed for `stale_s`, or one holding the job's own ID (Vertex restarts a crashed script under the same
+  job), is taken over. If `wait_s` runs out, the job converts locally and doesn't publish.
 - **Where it lives:** `_cache/` in the org's training bucket, never under `--model_output_directory`. Nothing
   removes old entries, so add a lifecycle rule on that prefix, or delete it yourself.
 
 Measured on a 50-sequence, 6,298-frame dataset with four jobs submitted at once: one job built the dataset, and
 the other three got it from the cache in 0.4–0.5 s. A job that crashed holding the lock was taken over by the
-next job.
+next job, and a run Vertex restarted after a crash took over its own lock straight away.
 
 ## Other modules
 
