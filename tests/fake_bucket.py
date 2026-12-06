@@ -24,9 +24,11 @@ class Blob:
 
     def upload_from_string(self, data, if_generation_match=None):
         with self.b.mu:
-            if if_generation_match == 0 and self.name in self.b.objs:
-                raise PreconditionFailed("exists")
+            current = self.b.objs.get(self.name, (None, 0))[1]
+            if if_generation_match is not None and if_generation_match != current:
+                raise PreconditionFailed("generation mismatch")
             self.b.put(self.name, data if isinstance(data, str) else data.decode())
+            self.generation = self.b.gen
 
     def upload_from_filename(self, path):
         self.upload_from_string(open(path, "rb").read())

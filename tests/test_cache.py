@@ -67,3 +67,23 @@ def test_key_ignores_row_order_but_not_settings(tmp_path):
     pq.write_table(t.take([2, 0, 1]), b)
     assert cache_key([a], {"fps": 10}) == cache_key([b], {"fps": 10})
     assert cache_key([a], {"fps": 10}) != cache_key([a], {"fps": 5})
+
+
+def test_a_slow_build_keeps_its_lock_past_stale_s(tmp_path):
+    bucket, builds, outcomes = Bucket(), [], []
+
+    def build(dest):
+        builds.append(1)
+        time.sleep(1.0)  # five times stale_s: only the heartbeat keeps the lock fresh
+        make(dest)
+
+    def job(i):
+        outcomes.append(fetch_or_build(bucket, "k", tmp_path / str(i), build, job_id=f"job-{i}",
+                                       wait_s=5, stale_s=0.2, poll_s=0.02))
+
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(3)]
+    threads[0].start()
+    time.sleep(0.1)
+    [t.start() for t in threads[1:]]
+    [t.join() for t in threads]
+    assert len(builds) == 1 and sorted(outcomes) == ["built", "hit", "hit"]

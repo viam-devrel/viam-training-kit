@@ -10,7 +10,9 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -58,6 +60,28 @@ def _take_lock(lock, job_id: str, stale_s: float) -> bool:
         return False
 
 
+@contextmanager
+def _heartbeat(lock, job_id: str, every_s: float):
+    """Rewrite the lock while building, so a build longer than stale_s isn't mistaken for a dead one."""
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(every_s):
+            try:  # a new generation also resets time_created, which waiting jobs read as the lock's age
+                lock.upload_from_string(job_id, if_generation_match=lock.generation)
+            except (PreconditionFailed, NotFound):
+                logger.warning("Lost the cache lock to another job; this build won't be the only one")
+                return
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
 def _upload(bucket, prefix: str, root: Path) -> list[str]:
     names = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
     for name in names:  # ponytail: one file at a time; transfer_manager.upload_many if datasets have many files
@@ -77,6 +101,8 @@ def fetch_or_build(bucket, prefix: str, dest: Path, build: Callable[[Path], None
 
     bucket: a google.cloud.storage Bucket, e.g. gcs.client().bucket(gcs.bucket_from_mount(output_dir)).
     wait_s should cover a full build: it is how long a job waits for another job's build before doing its own.
+    stale_s is how long a lock may go unrefreshed before it counts as abandoned; the builder refreshes it
+    every stale_s / 3, so builds may take longer than stale_s.
     """
     job_id = job_id or os.environ.get("CLOUD_ML_JOB_ID") or f"pid-{os.getpid()}"
     dest = Path(dest)
@@ -93,8 +119,9 @@ def fetch_or_build(bucket, prefix: str, dest: Path, build: Callable[[Path], None
         return True
 
     def build_and_publish() -> str:
-        build(dest)
-        names = _upload(bucket, prefix, dest)
+        with _heartbeat(lock, job_id, stale_s / 3):
+            build(dest)
+            names = _upload(bucket, prefix, dest)
         done.upload_from_string(json.dumps({"files": names, "job": job_id}))  # last: marks the upload whole
         logger.info("Built and published %d files to %s", len(names), prefix)
         return "built"
